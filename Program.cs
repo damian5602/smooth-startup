@@ -11,7 +11,7 @@ class Program
 
     static bool Allowed(object? state) => state == null || state is byte[] { Length: >= 4 } b && BitConverter.ToUInt32(b) is 2 or 6;
 
-    // Skip ambiguous unquoted paths, scripts and all RunOnce entries.
+    // Skip ambiguous unquoted paths, scripts and shell executables.
     static ProcessStartInfo? Parse(string command)
     {
         command = command.Trim();
@@ -33,16 +33,18 @@ class Program
     static bool Enabled(RegistryKey? flags, RegistryKey? perUser, string name) =>
         Allowed(flags?.GetValue(name)) && Allowed(perUser?.GetValue(name));
 
-    static IEnumerable<ProcessStartInfo> Items(RegistryKey root, bool user)
+    static IEnumerable<ProcessStartInfo> Items(RegistryKey root, bool user, bool wow = false)
     {
         using var run = root.OpenSubKey(Run);
-        using var flags = root.OpenSubKey(Approved + "Run");
-        using var userFlags = user ? null : Registry.CurrentUser.OpenSubKey(Approved + "Run");
+        var nameKey = Approved + (wow ? "Run32" : "Run");
+        using var flags = (wow ? Registry.LocalMachine : root).OpenSubKey(nameKey);
+        using var userFlags = user ? null : Registry.CurrentUser.OpenSubKey(nameKey);
         if (run != null)
             foreach (var name in run.GetValueNames())
                 if (Enabled(flags, userFlags, name) && run.GetValue(name) is string s && Parse(s) is { } item && File.Exists(item.FileName))
                     yield return item;
 
+        if (wow) yield break;
         var folder = Environment.GetFolderPath(user ? Environment.SpecialFolder.Startup : Environment.SpecialFolder.CommonStartup);
         if (!Directory.Exists(folder)) yield break;
         using var shortcuts = root.OpenSubKey(Approved + "StartupFolder");
@@ -55,10 +57,43 @@ class Program
         }
     }
 
+    static bool Deferred(string name) => name.TrimStart('*').StartsWith('!');
+
+    // Only opt-in per-user entries. Leave machine-wide setup and unsupported commands to Windows.
+    static void Once(EventWaitHandle stop)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(Run + "Once", true);
+        if (key == null) return;
+        foreach (var name in key.GetValueNames())
+        {
+            if (stop.WaitOne(0)) break;
+            if (key.GetValue(name) is not string command || Parse(command) is not { } item || !File.Exists(item.FileName)) continue;
+            bool defer = Deferred(name);
+            if (key.GetValue(name) as string != command) continue;
+            var raw = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            var kind = key.GetValueKind(name);
+            if (raw is not string value || kind is not (RegistryValueKind.ExpandString or RegistryValueKind.String)) continue;
+            if (!defer) key.DeleteValue(name);
+            try
+            {
+                using var process = Process.Start(item) ?? throw new InvalidOperationException();
+                if (!defer) continue;
+                while (!process.WaitForExit(500)) if (stop.WaitOne(0)) return;
+                if (process.ExitCode == 0 && key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string == value)
+                    key.DeleteValue(name, false);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+            {
+                if (!defer && key.GetValue(name) == null) key.SetValue(name, value, kind);
+            }
+        }
+    }
+
     static int Main(string[] args) => Guard(args, () =>
     {
         if (args is ["--self-test"])
         {
+            Check(Deferred("!Setup") && Deferred("*!Setup") && !Deferred("Test!"));
             Check(!Allowed(new byte[] { 3, 0, 0, 0 }) && Allowed(null) && Allowed(new byte[] { 2, 0, 0, 0 }));
             Check(!Allowed(new byte[] { 2, 1, 0, 0 }) && !Allowed(new byte[] { 2 }));
             Check(Parse("\"C:\\App.exe\"bad") == null && Parse(@"\\server\app.exe") == null);
@@ -72,12 +107,14 @@ class Program
         if (!first) return;
         using var stop = EventWaitHandle.OpenExisting(@"Local\SmoothShell.Restore");
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in Items(Registry.LocalMachine, false).Concat(Items(Registry.CurrentUser, true)))
+        using var wow = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
+        foreach (var item in Items(Registry.LocalMachine, false).Concat(Items(wow, false, true)).Concat(Items(Registry.CurrentUser, true)))
         {
             if (stop.WaitOne(0)) break;
             if (!seen.Add(item.FileName + "\0" + item.Arguments)) continue;
             try { Process.Start(item)?.Dispose(); }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { }
         }
+        if (Read().RunOnce && FindWindow("Progman", null) == 0) Once(stop);
     });
 }
